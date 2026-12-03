@@ -1,0 +1,354 @@
+# Cloud SQL request schema, version 1 (DRAFT)
+#
+# Single definition of the Cloud SQL service requests in the service catalog
+# and of how each answer lands in this factory's tfvars. The service catalog
+# forms are built from this file; see README.md in this folder for the format.
+
+schema: cloud-sql
+version: 1
+status: draft
+
+target:
+  tfvars_file: "projects/{project_id}.tfvars"
+  map: instances
+  key: "{name}" # instance name, assigned by the cloud team
+
+# Size choices per environment, mapped to Cloud SQL tiers.
+# Rules enforced by the module: DEV shared-core only; TEST shared-core or
+# db-custom-*; PROD db-custom-* with at least 2 vCPU.
+size_table:
+  DEV:
+    S: db-f1-micro
+    M: db-g1-small
+  TEST:
+    S: db-g1-small
+    M: db-custom-1-3840
+    L: db-custom-2-7680
+  PROD:
+    S: db-custom-2-7680
+    M: db-custom-4-15360
+    L: db-custom-8-30720
+
+# Named transforms used by `transform:` below.
+transforms:
+  size_to_tier: "size_table[environment][size]; Custom -> db-custom-<vcpu>-<memory_gb * 1024>"
+  yes_no_to_availability: "Yes -> REGIONAL, No -> ZONAL"
+  lines_to_groups: "one email per line -> [\"group:<email>\", ...] (trimmed, lowercased, empty lines dropped)"
+  lowercase_label: "lowercase; characters outside [a-z0-9_-] replaced by '-'"
+
+# Field groups reused by several items.
+field_groups:
+
+  instance_reference:
+    - key: project
+      label: GCP project
+      help: "ID of the existing GCP project the instance lives in, e.g. pj-becfr-sbx-dev (not the project name or number)."
+      type: text
+      pattern: "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+      required: true
+      visible_to: [requester, approver]
+      maps_to: "{target_file}" # selects projects/<project_id>.tfvars
+    - key: instance_name
+      label: Instance name
+      help: "Name of the existing instance, e.g. bedbdpgsql01. Ask the cloud team if unsure."
+      type: text
+      pattern: "^bedb[dtp](pgsql|mysql)[0-9]{2}$"
+      required: true
+      visible_to: [requester, approver]
+      maps_to: "{key}" # selects instances[<instance_name>]
+
+  app_identity:
+    - key: app_identity_type
+      label: How will the application connect?
+      help: >-
+        Service account login is the standard. Password users are an exception
+        and need Security approval.
+      type: dropdown
+      choices:
+        - {value: service_account, label: "Service account (recommended)"}
+        - {value: password_user, label: "Password user (exception, needs Security approval)"}
+        - {value: none, label: "No application user for now"}
+      required: true
+      visible_to: [requester, approver]
+      maps_to: null # selects which section below applies
+      approval:
+        password_user: security
+    - key: app_service_account
+      label: Application service account
+      help: "Email of the service account the application runs as, e.g. app-x@project.iam.gserviceaccount.com."
+      type: text
+      pattern: "^[a-z0-9-]+@[a-z0-9-]+\\.iam\\.gserviceaccount\\.com$"
+      required: true
+      section: {field: app_identity_type, value: service_account}
+      visible_to: [requester, approver]
+      maps_to: "users.app.name"
+      constant_siblings:
+        users.app.type: CLOUD_IAM_SERVICE_ACCOUNT
+    - key: app_username
+      label: Database username
+      help: "Lowercase letters, digits and underscores. The password is generated and stored in Secret Manager."
+      type: text
+      pattern: "^[a-z][a-z0-9_]{2,31}$"
+      required: true
+      section: {field: app_identity_type, value: password_user}
+      visible_to: [requester, approver]
+      maps_to: "users.app.name"
+      constant_siblings:
+        users.app.type: BUILT_IN
+    - key: password_justification
+      label: Why can the application not use a service account?
+      type: paragraph
+      required: true
+      section: {field: app_identity_type, value: password_user}
+      visible_to: [requester, approver]
+      maps_to: null # kept on the request for the Security approval
+
+  reader_groups:
+    - key: reader_groups
+      label: Groups that need read access
+      help: >-
+        One Google group email per line. DEV: view, schema view, connect and
+        Cloud SQL Studio. TEST/PROD: view and schema view only. Individual users
+        and admin access are not possible.
+      type: paragraph
+      required: false
+      visible_to: [requester, approver]
+      maps_to: iam_members
+      transform: lines_to_groups
+
+  database_permissions:
+    - key: database_permissions
+      label: Database permissions
+      help: >-
+        Optional. Who needs which rights inside the database, e.g. "app: read and
+        write on schema sales", "group data-team@...: read only", "app runs
+        migrations (owner)". Applied manually by the cloud team.
+      type: paragraph
+      required: false
+      visible_to: [requester, approver]
+      maps_to: null # applied manually inside PostgreSQL/MySQL
+
+items:
+
+  # --------------------------------------------------------------------------
+  create_instance:
+    title: Request a Cloud SQL database instance
+    description: >-
+      New managed PostgreSQL or MySQL instance in an existing GCP project,
+      configured according to the IT Cloud governance rules for its environment.
+    fields:
+      - use: instance_reference.project
+
+      - key: app_name
+        label: App name
+        help: Application name used for cost reporting; the same value as the app_name label of the GCP project.
+        type: text
+        pattern: "^[a-z0-9_-]{2,63}$"
+        required: true
+        visible_to: [requester, approver]
+        maps_to: user_labels.app_name
+
+      - key: purpose
+        label: What is the database for?
+        help: Short description, used in the instance documentation.
+        type: text
+        required: true
+        visible_to: [requester, approver]
+        maps_to: null
+
+      - key: environment
+        label: Environment
+        help: >-
+          Determines sizing options, backups and recovery. DEV: no backups.
+          TEST: daily backups (7 days). PROD: daily backups (14 days) and
+          point-in-time recovery.
+        type: dropdown
+        choices: [DEV, TEST, PROD]
+        required: true
+        visible_to: [requester, approver]
+        maps_to: environment
+        drives_sections: true
+
+      - key: database_version
+        label: Database engine and version
+        type: dropdown
+        choices:
+          - {value: POSTGRES_15, label: "PostgreSQL 15 (recommended)"}
+          - {value: POSTGRES_14, label: "PostgreSQL 14"}
+          - {value: MYSQL_8_0, label: "MySQL 8.0"}
+        required: true
+        visible_to: [requester, approver]
+        maps_to: database_version
+
+      # Copied once per environment section (field names get a _<env> suffix).
+      - key: size
+        label: Size
+        type: dropdown
+        required: true
+        visible_to: [requester, approver]
+        maps_to: tier
+        transform: size_to_tier
+        copies:
+          DEV:
+            help: "S: very small (shared CPU, 0.6 GB RAM). M: small (shared CPU, 1.7 GB RAM)."
+            choices: [S, M]
+          TEST:
+            help: "S: shared CPU, 1.7 GB. M: 1 vCPU, 3.75 GB. L: 2 vCPU, 7.5 GB. Custom: specify below."
+            choices: [S, M, L, Custom]
+          PROD:
+            help: "S: 2 vCPU, 7.5 GB. M: 4 vCPU, 15 GB. L: 8 vCPU, 30 GB. Custom: specify below."
+            choices: [S, M, L, Custom]
+
+      # Only meaningful when size = Custom. Freshservice cannot nest dynamic
+      # sections, so the cloud team checks this during triage.
+      - key: custom_vcpu
+        label: "Custom size: vCPUs"
+        help: Only when Size is Custom. PROD needs at least 2.
+        type: number
+        required: false
+        required_when: {size: Custom}
+        visible_to: [requester, approver]
+        maps_to: tier
+        transform: size_to_tier
+        copies: {TEST: {}, PROD: {min: 2}}
+
+      - key: custom_memory_gb
+        label: "Custom size: memory (GB)"
+        help: Only when Size is Custom. Between 0.9 and 6.5 GB per vCPU.
+        type: number
+        required: false
+        required_when: {size: Custom}
+        visible_to: [requester, approver]
+        maps_to: tier
+        transform: size_to_tier
+        copies: {TEST: {}, PROD: {}}
+
+      - key: high_availability
+        label: High availability (standby in a second zone)
+        help: Roughly doubles the instance cost. Recommended for business-critical PROD databases.
+        type: dropdown
+        choices: ["Yes", "No"]
+        required: true
+        visible_to: [requester, approver]
+        maps_to: availability_type
+        transform: yes_no_to_availability
+        copies: {PROD: {}}
+        default_outside_section: ZONAL # DEV and TEST are always single-zone
+
+      - key: read_replica
+        label: Add a read replica
+        help: >-
+          Read-only copy for reporting or read-heavy workloads, same size as the
+          primary. For MySQL only available in PROD.
+        type: checkbox
+        required: false
+        visible_to: [requester, approver]
+        maps_to: read_replica
+        copies: {TEST: {}, PROD: {}}
+        when_checked:
+          read_replica.tier: "<same as tier>"
+          read_replica.name: "<from read_replica_name>"
+
+      - key: disk_size
+        label: Initial storage (GB)
+        help: Minimum 20 GB. Storage grows automatically up to the limit below.
+        type: number
+        min: 20
+        required: true
+        visible_to: [requester, approver]
+        maps_to: disk_size
+
+      - key: disk_autoresize_limit
+        label: Maximum storage (GB)
+        help: Upper limit for automatic growth. Must be larger than the initial storage. Protects against runaway cost.
+        type: number
+        required: true
+        check: "> disk_size"
+        visible_to: [requester, approver]
+        maps_to: disk_autoresize_limit
+
+      - key: database_name
+        label: First database name
+        help: Lowercase letters, digits and underscores. More databases can be added later with a separate request.
+        type: text
+        pattern: "^[a-z][a-z0-9_]{0,62}$"
+        required: true
+        visible_to: [requester, approver]
+        maps_to: "databases.{database_name}.name"
+
+      - use: app_identity
+      - use: reader_groups
+      - use: database_permissions
+
+      # Cloud team only (not visible to requester or approver).
+      - key: instance_name
+        label: Instance name
+        help: "bedb + d/t/p + pgsql/mysql + next free 2-digit serial."
+        type: text
+        pattern: "^bedb[dtp](pgsql|mysql)[0-9]{2}$"
+        required: false
+        visible_to: []
+        maps_to: name
+      - key: read_replica_name
+        label: Read replica name
+        help: Same convention as the instance, different serial.
+        type: text
+        pattern: "^bedb[dtp](pgsql|mysql)[0-9]{2}$"
+        required: false
+        visible_to: []
+        maps_to: read_replica.name
+      - key: private_network
+        label: Shared VPC network self-link
+        help: From Networking for the target project.
+        type: text
+        required: false
+        visible_to: []
+        maps_to: private_network
+      - key: allocated_ip_range
+        label: PSA allocated range name
+        type: text
+        required: false
+        visible_to: []
+        maps_to: allocated_ip_range
+
+    constants:
+      deletion_protection: true
+      user_labels.request_id: "{ticket_id}" # transform: lowercase_label
+
+  # --------------------------------------------------------------------------
+  add_database:
+    title: Add a database to a Cloud SQL instance
+    fields:
+      - use: instance_reference
+      - key: database_name
+        label: Database name
+        help: Lowercase letters, digits and underscores.
+        type: text
+        pattern: "^[a-z][a-z0-9_]{0,62}$"
+        required: true
+        visible_to: [requester, approver]
+        maps_to: "databases.{database_name}.name"
+
+  # --------------------------------------------------------------------------
+  add_user:
+    title: Add an application user to a Cloud SQL instance
+    fields:
+      - use: instance_reference
+      - use: app_identity
+      - use: database_permissions
+    notes: "users map key is derived from the username or service account name instead of 'app'."
+
+  # --------------------------------------------------------------------------
+  manage_access:
+    title: Grant or revoke read access to a Cloud SQL instance
+    fields:
+      - use: instance_reference
+      - key: access_action
+        label: Grant or revoke
+        type: dropdown
+        choices: [Grant, Revoke]
+        required: true
+        visible_to: [requester, approver]
+        maps_to: null # add to or remove from iam_members
+      - use: reader_groups
+      - use: database_permissions

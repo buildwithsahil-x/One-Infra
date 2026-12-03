@@ -1,0 +1,18 @@
+# One Infra factory landing zone CI (state groups)
+# State group "projects": one Terraform root in projects/, one
+# projects/<project_id>.tfvars and GitLab state projects-<project_id> per GCP
+# project. The parent pipeline plans only the changed projects and triggers a
+# child pipeline. Plan uses the read-only PLAN_SERVICE_ACCOUNT; apply uses
+# SERVICE_ACCOUNT on the protected default branch.
+
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-factory-pipeline"
+    file: "/terraform-factory-state-groups-parent.yml"
+    ref: "v0.5.1"
+    inputs:
+      state_groups: "projects"
+      pipeline_project: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-factory-pipeline"
+      pipeline_ref: "v0.5.1"
+      # cloud-sql module requires Terraform >= 1.11; 1.11.4 includes the fix for
+      # modules with ephemeral resources and zero instances.
+      terraform_version: "1.11.4"
