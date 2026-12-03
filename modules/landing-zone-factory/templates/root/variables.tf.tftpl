@@ -1,0 +1,17 @@
+variable "region" {
+  type        = string
+  description = "Default region for resources."
+  default     = "europe-west1"
+}
+
+variable "factory_name" {
+  type        = string
+  description = "Factory name."
+  default     = "${factory_name}"
+}
+
+variable "instances" {
+  type        = map(any)
+  description = "Map of factory instances to provision (product-specific schema; each instance targets a consumer project)."
+  default     = {}
+}

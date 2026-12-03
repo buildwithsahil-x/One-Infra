@@ -1,0 +1,197 @@
+# One Infra — Terraform workload BRANCH pipeline include
+# WIF is a dedicated job. fmt/validate skip GCP. Plan needs :wif.
+# branch:wif and plan use the read-only plan identity (PLAN_SERVICE_ACCOUNT_<ENV>).
+# The single manual apply mints a fresh token for the deploy identity
+# (SERVICE_ACCOUNT_<ENV>), which is only usable from the protected env branch.
+
+spec:
+  inputs:
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    working_directory:
+      type: string
+      default: "."
+
+---
+
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/google-wif-auth"
+    file: "/google-wif-auth.yml"
+    ref: "v0.2.0"
+    inputs:
+      name_prefix: branch
+      service_account: ""
+      wif_job_role: "plan"
+
+# Consumer repos generate additional workflow rules listing allowed env branches.
+
+stages:
+  - validate
+  - auth
+  - plan
+  - apply
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+.branch_env:
+  setup: |
+    set -euo pipefail
+    if [ -z "${APP_NAME:-}" ]; then
+      echo "APP_NAME CI/CD variable is required (set by landing-zone-workload module)."
+      exit 1
+    fi
+    if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
+      ENV_NAME="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+    else
+      ENV_NAME="${CI_COMMIT_BRANCH}"
+    fi
+    export ENV_NAME
+    export ONE_INFRA_ENV_NAME="${ENV_NAME}"
+    export TF_VAR_app_name="${APP_NAME}"
+    export TF_VAR_environment="${ENV_NAME}"
+    export TF_VAR_project_id="pj-becfr-${APP_NAME}-${ENV_NAME}"
+    export TF_ADDRESS="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${ENV_NAME}"
+    echo "Environment branch/target=${ENV_NAME} project_id=${TF_VAR_project_id} state=${ENV_NAME}"
+
+# HTTP state backend: credentials MUST be env-only (TF_HTTP_*), never
+# -backend-config=password — that value is embedded in tfplan and breaks apply.
+.one_infra_http_backend:
+  setup: |
+    set -euo pipefail
+    export TF_HTTP_ADDRESS="${TF_ADDRESS}"
+    export TF_HTTP_LOCK_ADDRESS="${TF_ADDRESS}/lock"
+    export TF_HTTP_UNLOCK_ADDRESS="${TF_ADDRESS}/lock"
+    export TF_HTTP_USERNAME="gitlab-ci-token"
+    export TF_HTTP_PASSWORD="${CI_JOB_TOKEN}"
+    export TF_HTTP_LOCK_METHOD="POST"
+    export TF_HTTP_UNLOCK_METHOD="DELETE"
+    export TF_HTTP_RETRY_WAIT_MIN="5"
+  init: |
+    set -euo pipefail
+    terraform init -reconfigure \
+      -backend-config="address=${TF_HTTP_ADDRESS}" \
+      -backend-config="lock_address=${TF_HTTP_LOCK_ADDRESS}" \
+      -backend-config="unlock_address=${TF_HTTP_UNLOCK_ADDRESS}" \
+      -backend-config="lock_method=${TF_HTTP_LOCK_METHOD}" \
+      -backend-config="unlock_method=${TF_HTTP_UNLOCK_METHOD}" \
+      -backend-config="retry_wait_min=${TF_HTTP_RETRY_WAIT_MIN}"
+
+.branch_terraform_base:
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  before_script:
+    - !reference [.branch_env, setup]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - |
+      set -euo pipefail
+      TFVARS_FILE="${ENV_NAME}.tfvars"
+      if [ ! -f "${TFVARS_FILE}" ]; then
+        echo "ERROR: Missing ${TFVARS_FILE} for environment branch '${ENV_NAME}'."
+        echo "Add a values file named exactly after the branch (e.g. dev.tfvars, prod.tfvars)."
+        exit 1
+      fi
+      export TFVARS_FILE
+      echo "Using -var-file=${TFVARS_FILE}"
+    - !reference [.one_infra_http_backend, init]
+
+.branch_terraform_gcp:
+  extends: .branch_terraform_base
+  before_script:
+    - !reference [.branch_env, setup]
+    - !reference [.one_infra_wif, load_token]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - |
+      set -euo pipefail
+      TFVARS_FILE="${ENV_NAME}.tfvars"
+      if [ ! -f "${TFVARS_FILE}" ]; then
+        echo "ERROR: Missing ${TFVARS_FILE} for environment branch '${ENV_NAME}'."
+        exit 1
+      fi
+      export TFVARS_FILE
+    - !reference [.one_infra_http_backend, init]
+
+branch:wif:
+  before_script:
+    - !reference [.branch_env, setup]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+
+fmt:
+  extends: .branch_terraform_base
+  stage: validate
+  script:
+    - terraform fmt -check -recursive -diff
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+
+validate:
+  extends: .branch_terraform_base
+  stage: validate
+  script:
+    - terraform validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+
+plan:
+  extends: .branch_terraform_gcp
+  stage: plan
+  script:
+    - terraform plan -var-file="${TFVARS_FILE}" -out=tfplan
+    - terraform show -no-color tfplan > plan.txt
+  artifacts:
+    paths:
+      - $[[ inputs.working_directory ]]/tfplan
+      - $[[ inputs.working_directory ]]/plan.txt
+    expire_in: 7 days
+    reports:
+      terraform: $[[ inputs.working_directory ]]/plan.txt
+  needs:
+    - job: branch:wif
+      artifacts: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+
+apply:
+  extends:
+    - .branch_terraform_base
+    - .branch_wif_auth
+  stage: apply
+  before_script:
+    - !reference [.branch_env, setup]
+    - !reference [.one_infra_wif, auth]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - |
+      set -euo pipefail
+      TFVARS_FILE="${ENV_NAME}.tfvars"
+      if [ ! -f "${TFVARS_FILE}" ]; then
+        echo "ERROR: Missing ${TFVARS_FILE} for environment branch '${ENV_NAME}'."
+        exit 1
+      fi
+      export TFVARS_FILE
+    - !reference [.one_infra_http_backend, init]
+  script:
+    - terraform apply -auto-approve tfplan
+  needs:
+    - job: plan
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false
+  resource_group: terraform-apply-branch
+  environment:
+    name: $CI_COMMIT_BRANCH

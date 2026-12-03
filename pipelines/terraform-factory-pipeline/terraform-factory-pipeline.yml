@@ -1,0 +1,285 @@
+# One Infra - Terraform factory pipeline include
+# Pin with: include.project + file + ref (SemVer tag)
+#
+# Dedicated :wif job (auth stage) feeds plan via token artifacts.
+# fmt/validate skip GCP. Single manual :apply mints a fresh WIF token at start.
+
+spec:
+  inputs:
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    working_directory:
+      type: string
+      default: "."
+    state_name:
+      type: string
+      default: "default"
+    name_prefix:
+      type: string
+      default: "default"
+      description: "Job name prefix (use default for single-root factories)."
+    var_file:
+      type: string
+      default: ""
+      description: "Optional -var-file path relative to working_directory (child pipelines). Empty = use terraform.tfvars / defaults only."
+    skip_change_rules:
+      type: boolean
+      default: false
+      description: "When true, run jobs without rules:changes (child pipelines already filtered by the state groups parent)."
+    run_fmt_validate:
+      type: boolean
+      default: true
+      description: "When false, skip :fmt and :validate jobs (state groups parent already validated the group roots)."
+    require_gitlab_token:
+      type: boolean
+      default: false
+      description: "Require GITLAB_PLAN_TOKEN (plan) and GITLAB_TOKEN (apply) for the GitLab Terraform provider (LZ factory roots). Leave false for GCP-only roots like master-project."
+    plan_on_merge_requests:
+      type: boolean
+      default: true
+      description: "When false, merge request pipelines run only fmt and validate (no :wif or :plan). For roots whose plan needs credentials that merge request pipelines do not get."
+
+---
+
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/google-wif-auth"
+    file: "/google-wif-auth.yml"
+    ref: "v0.2.0"
+    inputs:
+      name_prefix: $[[ inputs.name_prefix ]]
+      service_account: ""
+      wif_job_role: "plan"
+  - local: "/terraform-snippets.yml"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "pipeline"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - validate
+  - auth
+  - plan
+  - apply
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+# Path filters for rules:changes. When working_directory is ".", GitLab patterns
+# "./*" / "./**/*" do NOT match root files like terraform.tfvars; also list
+# root globs ("*", "*.tfvars", ...).
+.one_infra_change_paths:
+  paths:
+    - "$[[ inputs.working_directory ]]/**/*"
+    - "$[[ inputs.working_directory ]]/*"
+    - "*"
+    - "**/*"
+    - "*.tf"
+    - "*.tfvars"
+    - ".terraform.lock.hcl"
+    - ".gitlab-ci.yml"
+
+# Job rules (:wif and :plan): skip_change_rules for child pipelines; otherwise path filters.
+.one_infra_job_rules:
+  rules:
+    - if: '"$[[ inputs.plan_on_merge_requests ]]" == "false" && $CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "parent_pipeline"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "pipeline"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: !reference [.one_infra_change_paths, paths]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: !reference [.one_infra_change_paths, paths]
+
+.one_infra_fmt_validate_rules:
+  rules:
+    - if: '"$[[ inputs.run_fmt_validate ]]" == "false"'
+      when: never
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "parent_pipeline"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "pipeline"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: !reference [.one_infra_change_paths, paths]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: !reference [.one_infra_change_paths, paths]
+
+.one_infra_apply_rules:
+  rules:
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+    - if: '"$[[ inputs.skip_change_rules ]]" == "true" && $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: !reference [.one_infra_change_paths, paths]
+      when: manual
+      allow_failure: false
+
+.one_infra_tf_var_file:
+  # POSIX sh only: hashicorp/terraform images use ash, not bash (no arrays).
+  plan_args: |
+    set -euo pipefail
+    VAR_FILE_INPUT="$[[ inputs.var_file ]]"
+    if [ -n "${VAR_FILE_INPUT}" ]; then
+      if [ ! -f "${VAR_FILE_INPUT}" ]; then
+        echo "ERROR: var_file '${VAR_FILE_INPUT}' not found under $(pwd)"
+        exit 1
+      fi
+      STEM="$(basename "${VAR_FILE_INPUT}" .tfvars)"
+      echo "Using -var-file=${VAR_FILE_INPUT} expected_project_id=${STEM}"
+      terraform plan -var-file="${VAR_FILE_INPUT}" -var="expected_project_id=${STEM}" -out=tfplan
+    else
+      terraform plan -out=tfplan
+    fi
+    terraform show -no-color tfplan > plan.txt
+
+# GitLab provider env for roots that stamp GitLab resources (LZ factory).
+# master-project is GCP-only - keep require_gitlab_token false there.
+# Plan prefers the read-only GITLAB_PLAN_TOKEN (unprotected, usable on merge
+# requests) and falls back to GITLAB_TOKEN; apply always uses GITLAB_TOKEN.
+.one_infra_gitlab_provider:
+  setup_plan: |
+    set -euo pipefail
+    REQUIRE_GITLAB_TOKEN="$[[ inputs.require_gitlab_token ]]"
+    export GITLAB_BASE_URL="${GITLAB_BASE_URL:-${CI_API_V4_URL}}"
+    export GITLAB_EARLY_AUTH_CHECK="${GITLAB_EARLY_AUTH_CHECK:-false}"
+    if [ -n "${GITLAB_PLAN_TOKEN:-}" ]; then
+      export GITLAB_TOKEN="${GITLAB_PLAN_TOKEN}"
+      echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_PLAN_TOKEN)"
+    elif [ -n "${GITLAB_TOKEN:-}" ]; then
+      echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_TOKEN)"
+    else
+      if [ "${REQUIRE_GITLAB_TOKEN}" = "true" ]; then
+        echo "ERROR: CI/CD variable GITLAB_PLAN_TOKEN or GITLAB_TOKEN is not set."
+        echo "Set unprotected GITLAB_PLAN_TOKEN (read_api) for plans, or protected GITLAB_TOKEN (api)."
+        echo "CI_JOB_TOKEN cannot authenticate the GitLab Terraform provider for LZ stamping."
+        exit 1
+      fi
+      echo "GITLAB_PLAN_TOKEN and GITLAB_TOKEN unset - skipping GitLab provider env (OK for GCP-only roots)."
+    fi
+  setup: |
+    set -euo pipefail
+    REQUIRE_GITLAB_TOKEN="$[[ inputs.require_gitlab_token ]]"
+    export GITLAB_BASE_URL="${GITLAB_BASE_URL:-${CI_API_V4_URL}}"
+    export GITLAB_EARLY_AUTH_CHECK="${GITLAB_EARLY_AUTH_CHECK:-false}"
+    if [ -z "${GITLAB_TOKEN:-}" ]; then
+      if [ "${REQUIRE_GITLAB_TOKEN}" = "true" ]; then
+        echo "ERROR: CI/CD variable GITLAB_TOKEN is not set."
+        echo "Create a project or group access token (or PAT) with api scope on this GitLab,"
+        echo "then set masked CI variable GITLAB_TOKEN on this project (or parent group)."
+        echo "CI_JOB_TOKEN cannot authenticate the GitLab Terraform provider for LZ stamping."
+        exit 1
+      fi
+      echo "GITLAB_TOKEN unset - skipping GitLab provider env (OK for GCP-only roots)."
+    else
+      echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_TOKEN)"
+    fi
+
+# Terraform only (GitLab state via job token). No GCP / WIF.
+".$[[ inputs.name_prefix ]]_terraform_base":
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  variables:
+    TF_ADDRESS: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/$[[ inputs.state_name ]]"
+  cache:
+    key: tf-plugins-$[[ inputs.terraform_version ]]
+    paths:
+      - .terraform-plugin-cache/
+    policy: pull-push
+  before_script:
+    - !reference [.one_infra_tf_plugin_cache, setup]
+    - !reference [.one_infra_git_modules, setup]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+
+# Plan: load token from :wif artifacts (dotenv + file).
+".$[[ inputs.name_prefix ]]_terraform_gcp":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  before_script:
+    - !reference [.one_infra_tf_plugin_cache, setup]
+    - !reference [.one_infra_wif, load_token]
+    - !reference [.one_infra_gitlab_provider, setup_plan]
+    - !reference [.one_infra_git_modules, setup]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+
+# Restrict the shared :wif job (defined by google-wif-auth include).
+"$[[ inputs.name_prefix ]]:wif":
+  rules: !reference [.one_infra_job_rules, rules]
+
+"$[[ inputs.name_prefix ]]:fmt":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  stage: validate
+  script:
+    - terraform fmt -check -recursive -diff
+  rules: !reference [.one_infra_fmt_validate_rules, rules]
+
+"$[[ inputs.name_prefix ]]:validate":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  stage: validate
+  script:
+    - terraform validate
+  rules: !reference [.one_infra_fmt_validate_rules, rules]
+
+"$[[ inputs.name_prefix ]]:plan":
+  extends: .$[[ inputs.name_prefix ]]_terraform_gcp
+  stage: plan
+  script:
+    - !reference [.one_infra_tf_var_file, plan_args]
+  artifacts:
+    paths:
+      - $[[ inputs.working_directory ]]/tfplan
+      - $[[ inputs.working_directory ]]/plan.txt
+      # Reuse providers on apply so a flaky GitHub download mid-pipeline does not fail apply.
+      - $[[ inputs.working_directory ]]/.terraform/providers
+    expire_in: 7 days
+    reports:
+      terraform: $[[ inputs.working_directory ]]/plan.txt
+  needs:
+    - job: "$[[ inputs.name_prefix ]]:wif"
+      artifacts: true
+  rules: !reference [.one_infra_job_rules, rules]
+
+# Single manual apply: mint a fresh WIF token when the job starts (do not reuse plan-stage token).
+"$[[ inputs.name_prefix ]]:apply":
+  extends:
+    - .$[[ inputs.name_prefix ]]_terraform_base
+    - .$[[ inputs.name_prefix ]]_wif_auth
+  stage: apply
+  cache:
+    key: tf-plugins-$[[ inputs.terraform_version ]]
+    paths:
+      - .terraform-plugin-cache/
+    policy: pull
+  before_script:
+    - !reference [.one_infra_tf_plugin_cache, setup]
+    - !reference [.one_infra_wif, auth]
+    - !reference [.one_infra_gitlab_provider, setup]
+    - !reference [.one_infra_git_modules, setup]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+  script:
+    - terraform apply -auto-approve tfplan
+  needs:
+    - job: "$[[ inputs.name_prefix ]]:plan"
+      artifacts: true
+  rules: !reference [.one_infra_apply_rules, rules]
+  resource_group: terraform-apply-$[[ inputs.name_prefix ]]
+  environment:
+    name: $[[ inputs.name_prefix ]]

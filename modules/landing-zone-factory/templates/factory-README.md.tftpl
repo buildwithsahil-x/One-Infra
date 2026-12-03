@@ -1,0 +1,24 @@
+# ${factory_name} - One Infra factory landing zone
+
+## Layout
+
+Single Terraform root at the repository root (no per-environment directories or branches).
+**No GCP house project** - this factory deploys into **existing consumer projects** configured per instance in tfvars.
+
+CI identity (in master project `${master_project}`):
+
+`${service_account}`
+
+Set as GitLab CI/CD variables at bootstrap: `SERVICE_ACCOUNT`, `WIF_POOL_PROVIDER`, `WIF_POOL_AUDIENCE`.
+
+State: GitLab Terraform state `default`.
+
+## How to work
+
+1. Define instances in `terraform.tfvars` (each instance includes the target consumer `project_id`).
+2. MR -> plan; merge -> manual `default:apply`.
+3. WIF binding for the factory service account is created at landing-zone bootstrap. Security grants org/folder IAM so the SA can manage consumer projects.
+
+## Networking
+
+Owned by the Networking team in their own repos - not configured here.

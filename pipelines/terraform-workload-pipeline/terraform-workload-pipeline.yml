@@ -1,0 +1,201 @@
+# One Infra — Terraform workload pipeline include (directories layout)
+# Pin with: include.project + file + ref (SemVer tag)
+#
+# WIF is a dedicated job. fmt/validate skip GCP. Plan needs :wif.
+# :wif and :plan use the read-only plan identity (PLAN_SERVICE_ACCOUNT_<ENV>).
+# The single manual :apply mints a fresh token for the deploy identity
+# (SERVICE_ACCOUNT_<ENV>), which is only usable from the protected default
+# branch, and runs in the GitLab environment <env> (protection and approvals).
+
+spec:
+  inputs:
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    working_directory:
+      type: string
+      default: "."
+    state_name:
+      type: string
+      default: "default"
+    name_prefix:
+      type: string
+      default: "default"
+      description: "Environment token (e.g. dev). Selects SERVICE_ACCOUNT_<ENV>."
+
+---
+
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/google-wif-auth"
+    file: "/google-wif-auth.yml"
+    ref: "v0.2.0"
+    inputs:
+      name_prefix: $[[ inputs.name_prefix ]]
+      service_account: ""
+      wif_job_role: "plan"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - validate
+  - auth
+  - plan
+  - apply
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+# HTTP state backend: credentials MUST be env-only (TF_HTTP_*), never
+# -backend-config=password — that value is embedded in tfplan and breaks apply.
+.one_infra_http_backend:
+  setup: |
+    set -euo pipefail
+    export TF_HTTP_ADDRESS="${TF_ADDRESS}"
+    export TF_HTTP_LOCK_ADDRESS="${TF_ADDRESS}/lock"
+    export TF_HTTP_UNLOCK_ADDRESS="${TF_ADDRESS}/lock"
+    export TF_HTTP_USERNAME="gitlab-ci-token"
+    export TF_HTTP_PASSWORD="${CI_JOB_TOKEN}"
+    export TF_HTTP_LOCK_METHOD="POST"
+    export TF_HTTP_UNLOCK_METHOD="DELETE"
+    export TF_HTTP_RETRY_WAIT_MIN="5"
+  init: |
+    set -euo pipefail
+    terraform init -reconfigure \
+      -backend-config="address=${TF_HTTP_ADDRESS}" \
+      -backend-config="lock_address=${TF_HTTP_LOCK_ADDRESS}" \
+      -backend-config="unlock_address=${TF_HTTP_UNLOCK_ADDRESS}" \
+      -backend-config="lock_method=${TF_HTTP_LOCK_METHOD}" \
+      -backend-config="unlock_method=${TF_HTTP_UNLOCK_METHOD}" \
+      -backend-config="retry_wait_min=${TF_HTTP_RETRY_WAIT_MIN}"
+
+".$[[ inputs.name_prefix ]]_terraform_base":
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  variables:
+    ONE_INFRA_ENV_NAME: "$[[ inputs.name_prefix ]]"
+    TF_ADDRESS: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/$[[ inputs.state_name ]]"
+  before_script:
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+
+".$[[ inputs.name_prefix ]]_terraform_gcp":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  before_script:
+    - !reference [.one_infra_wif, load_token]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+
+"$[[ inputs.name_prefix ]]:wif":
+  variables:
+    ONE_INFRA_ENV_NAME: "$[[ inputs.name_prefix ]]"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+
+"$[[ inputs.name_prefix ]]:fmt":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  stage: validate
+  script:
+    - terraform fmt -check -recursive -diff
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+
+"$[[ inputs.name_prefix ]]:validate":
+  extends: .$[[ inputs.name_prefix ]]_terraform_base
+  stage: validate
+  script:
+    - terraform validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+
+"$[[ inputs.name_prefix ]]:plan":
+  extends: .$[[ inputs.name_prefix ]]_terraform_gcp
+  stage: plan
+  script:
+    - terraform plan -out=tfplan
+    - terraform show -no-color tfplan > plan.txt
+  artifacts:
+    paths:
+      - $[[ inputs.working_directory ]]/tfplan
+      - $[[ inputs.working_directory ]]/plan.txt
+    expire_in: 7 days
+    reports:
+      terraform: $[[ inputs.working_directory ]]/plan.txt
+  needs:
+    - job: "$[[ inputs.name_prefix ]]:wif"
+      artifacts: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+
+"$[[ inputs.name_prefix ]]:apply":
+  extends:
+    - .$[[ inputs.name_prefix ]]_terraform_base
+    - .$[[ inputs.name_prefix ]]_wif_auth
+  stage: apply
+  before_script:
+    - !reference [.one_infra_wif, auth]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+  script:
+    - terraform apply -auto-approve tfplan
+  needs:
+    - job: "$[[ inputs.name_prefix ]]:plan"
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "$[[ inputs.working_directory ]]/**/*"
+        - "$[[ inputs.working_directory ]]/*"
+        - ".gitlab-ci.yml"
+      when: manual
+      allow_failure: false
+  resource_group: terraform-apply-$[[ inputs.name_prefix ]]
+  environment:
+    name: $[[ inputs.name_prefix ]]

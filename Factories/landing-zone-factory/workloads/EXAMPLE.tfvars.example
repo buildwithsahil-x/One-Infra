@@ -1,0 +1,24 @@
+# Example consumer landing zone: copy to workloads/<app_name>.tfvars.
+# State name and job prefix: workloads-<app_name>.
+
+app_name            = "dataplat"
+gitlab_group_id     = 12345
+gitlab_project_name = "dataplat-infra"
+environments        = ["dev", "test", "prod"]
+folder_ids = {
+  dev  = "folders/123456789012"
+  test = "folders/123456789012"
+  prod = "folders/123456789012"
+}
+
+human_group_emails   = ["gcp-dataplat-viewers@carrefour.com"]
+budget_amount        = 500
+pipeline_include_ref = "v0.4.0"
+pipeline_layout      = "directories"
+
+deploy_approvers = {
+  prod = {
+    usernames = ["alice"]
+    groups    = ["data-platform/leads"]
+  }
+}

@@ -1,0 +1,35 @@
+# ${app_name} — One Infra workload landing zone
+
+## Environments
+
+Each entry in the LZ `environments` list becomes:
+
+1. A GCP project `pj-becfr-{app_name}-{env}`
+2. A Terraform root at `envs/{env}/`
+3. A dedicated GitLab Terraform state named `{env}`
+4. CI jobs `{env}:fmt|validate|plan|apply` (apply is manual on the default branch)
+
+%{ for env, id in project_ids ~}
+### `${env}`
+
+- GCP project: `${id}`
+- Terraform root: `envs/${env}/`
+- State: GitLab state name `${env}`
+
+%{ endfor ~}
+
+## How to work
+
+1. Change files under `envs/<env>/` for that environment only.
+2. Open an MR — CI plans only environments whose paths changed.
+3. Merge, then manually run `{env}:apply` for each environment you intend to update.
+4. WIF bindings for deploy service accounts are created at landing-zone bootstrap (shared GitLab WIF pool).
+5. CI plans with the read-only `PLAN_SERVICE_ACCOUNT_<ENV>` and applies with `SERVICE_ACCOUNT_<ENV>`; both are set on this GitLab project at bootstrap. Apply only works from the protected `main` branch, in the protected GitLab environment `<env>`.
+
+## Labels
+
+Projects are labeled with required FinOps labels only: `app_name`, `env`.
+
+## Networking
+
+Shared VPC / IPs are owned by the Networking team in their own repos — not configured here.

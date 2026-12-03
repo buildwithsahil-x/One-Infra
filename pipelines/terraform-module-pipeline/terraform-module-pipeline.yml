@@ -1,0 +1,76 @@
+# One Infra — Terraform module pipeline include
+# Pin with: include.project + file + ref (SemVer tag)
+
+spec:
+  inputs:
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    working_directory:
+      type: string
+      default: "."
+
+---
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - validate
+  - release
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+.terraform_base:
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  before_script:
+    - cd "$[[ inputs.working_directory ]]"
+    - terraform --version
+
+fmt:
+  extends: .terraform_base
+  stage: validate
+  script:
+    - terraform fmt -check -recursive -diff
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+validate:
+  extends: .terraform_base
+  stage: validate
+  script:
+    - terraform init -backend=false
+    - terraform validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Publishes the module to GitLab's Terraform Module Registry when a SemVer tag is pushed.
+# Requires Module Registry to be enabled for this GitLab group/project.
+publish_module:
+  stage: release
+  image: curlimages/curl:8.5.0
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  script:
+    - |
+      set -euo pipefail
+      MODULE_NAME="$(echo "${CI_PROJECT_NAME}" | tr ' _' '-')"
+      MODULE_SYSTEM="google"
+      VERSION="${CI_COMMIT_TAG#v}"
+      echo "Publishing module ${MODULE_NAME}/${MODULE_SYSTEM} version ${VERSION}"
+      tar -czf "/tmp/${MODULE_NAME}.tgz" --exclude .git --exclude .terraform .
+      curl --fail-with-body --request PUT --location \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --upload-file "/tmp/${MODULE_NAME}.tgz" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/terraform/modules/${MODULE_NAME}/${MODULE_SYSTEM}/${VERSION}/file"
+  allow_failure: true
+  # allow_failure until Module Registry publish is verified in this GitLab instance

@@ -1,0 +1,11 @@
+# Factory resources for ${factory_name}, state group "${group}"
+#
+# No house GCP project. This root is planned once per target with
+# -var-file=<target_id>.tfvars, -var=target_id=<target_id> and GitLab state
+# ${group}-<target_id>.
+#
+# module "resource" {
+#   source = "..."
+#   target = var.target_id
+#   ...
+# }

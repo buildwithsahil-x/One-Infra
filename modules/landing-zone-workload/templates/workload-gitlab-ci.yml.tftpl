@@ -1,0 +1,14 @@
+# One Infra workload landing zone CI
+# One include per environment. Plan uses PLAN_SERVICE_ACCOUNT_<ENV>; apply uses SERVICE_ACCOUNT_<ENV>
+# (set by the landing-zone module at GitLab project bootstrap).
+
+include:
+%{ for env in environments ~}
+  - project: "${pipeline_project}"
+    file: "/terraform-workload-pipeline.yml"
+    ref: "${pipeline_ref}"
+    inputs:
+      working_directory: "envs/${env}"
+      state_name: "${env}"
+      name_prefix: "${env}"
+%{ endfor ~}

@@ -1,0 +1,11 @@
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-factory-pipeline"
+    file: "/terraform-factory-state-groups-parent.yml"
+    ref: "v0.5.4"
+    inputs:
+      state_groups: "workloads factories"
+      pipeline_ref: "v0.5.4"
+      require_gitlab_token: true
+
+variables:
+  PLAN_SERVICE_ACCOUNT: "sa-one-infra-lz-pln@pj-becfr-v1-one-infra-master.iam.gserviceaccount.com"

@@ -1,0 +1,214 @@
+# One Infra — shared Google WIF authentication (include:project)
+#
+# Pin with SemVer tag. Used by factory/workload (and any other) pipelines.
+#
+# Required project/group CI variables:
+#   WIF_POOL_AUDIENCE  — GitLab OIDC id_token audience
+#   WIF_POOL_PROVIDER  — STS audience (//iam.googleapis.com/projects/.../providers/...)
+#
+# Service account (either):
+#   - inputs.service_account = SA email, or
+#   - CI variable SERVICE_ACCOUNT at job runtime
+#
+# Optional: set ONE_INFRA_ENV_NAME to resolve SERVICE_ACCOUNT_<ENV> when SERVICE_ACCOUNT is unset.
+#
+# Plan vs deploy identity: set ONE_INFRA_WIF_ROLE=plan on read-only jobs (plan).
+# The plan role resolves PLAN_SERVICE_ACCOUNT, then PLAN_SERVICE_ACCOUNT_<ENV>,
+# and falls back to the deploy variables above when no plan variable exists
+# (repositories stamped before the plan identity existed).
+#
+# This include defines a visible "$[[ inputs.name_prefix ]]:wif" job that writes:
+#   - gcp_oauth_access_token  (file artifact)
+#   - wif.env                 (dotenv → GOOGLE_OAUTH_ACCESS_TOKEN for needed jobs)
+#
+# Consumers must declare stage "auth", then:
+#   plan/apply jobs: needs: ["$[[ inputs.name_prefix ]]:wif"] (artifacts/dotenv)
+#
+# Escape hatch: SKIP_WIF_AUTH=true (writes an empty marker; no GCP token)
+
+spec:
+  inputs:
+    name_prefix:
+      type: string
+      default: "default"
+      description: "Prefixes job names so multi-include consumers do not collide."
+    service_account:
+      type: string
+      default: ""
+      description: "GCP service account email. Empty uses CI variable SERVICE_ACCOUNT at runtime."
+    wif_image:
+      type: string
+      default: "alpine:3.20"
+      description: "Image for the WIF job (needs curl/jq or apk)."
+    wif_job_role:
+      type: string
+      default: "deploy"
+      options: ["deploy", "plan"]
+      description: "Identity of the visible :wif job. plan = read-only PLAN_SERVICE_ACCOUNT(_<ENV>) with fallback to the deploy identity."
+
+---
+
+".$[[ inputs.name_prefix ]]_wif_auth":
+  id_tokens:
+    GCP_OIDC_JWT:
+      aud: ${WIF_POOL_AUDIENCE}
+  variables:
+    ONE_INFRA_WIF_SERVICE_ACCOUNT: "$[[ inputs.service_account ]]"
+
+.one_infra_wif:
+  # Mint GOOGLE_OAUTH_ACCESS_TOKEN (verbose errors — no silent curl --fail).
+  auth: |
+    set -euo pipefail
+    if [ "${SKIP_WIF_AUTH:-}" = "true" ]; then
+      echo "SKIP_WIF_AUTH=true — skipping Google WIF authentication."
+      export GOOGLE_OAUTH_ACCESS_TOKEN=""
+    else
+      SA="${ONE_INFRA_WIF_SERVICE_ACCOUNT:-}"
+      if [ -z "${SA}" ] && [ "${ONE_INFRA_WIF_ROLE:-deploy}" = "plan" ]; then
+        SA="${PLAN_SERVICE_ACCOUNT:-}"
+        if [ -z "${SA}" ] && [ -n "${ONE_INFRA_ENV_NAME:-}" ]; then
+          ENV_UPPER="$(echo "${ONE_INFRA_ENV_NAME}" | tr '[:lower:]-' '[:upper:]_')"
+          eval "SA=\${PLAN_SERVICE_ACCOUNT_${ENV_UPPER}:-}"
+        fi
+        if [ -n "${SA}" ]; then
+          echo "Using plan (read-only) service account"
+        else
+          echo "No PLAN_SERVICE_ACCOUNT variable; falling back to the deploy service account"
+        fi
+      fi
+      if [ -z "${SA}" ]; then
+        SA="${SERVICE_ACCOUNT:-}"
+      fi
+      if [ -z "${SA}" ] && [ -n "${ONE_INFRA_ENV_NAME:-}" ]; then
+        ENV_UPPER="$(echo "${ONE_INFRA_ENV_NAME}" | tr '[:lower:]-' '[:upper:]_')"
+        eval "SA=\${SERVICE_ACCOUNT_${ENV_UPPER}:-}"
+        if [ -n "${SA}" ]; then
+          export SERVICE_ACCOUNT="${SA}"
+          echo "Resolved SERVICE_ACCOUNT from SERVICE_ACCOUNT_${ENV_UPPER}"
+        fi
+      fi
+      if [ -z "${SA}" ]; then
+        echo "ERROR: No service account for WIF."
+        echo "Pass inputs.service_account, set SERVICE_ACCOUNT, or set ONE_INFRA_ENV_NAME + SERVICE_ACCOUNT_<ENV>."
+        exit 1
+      fi
+      if [ -z "${WIF_POOL_PROVIDER:-}" ] || [ -z "${WIF_POOL_AUDIENCE:-}" ]; then
+        echo "ERROR: Missing CI/CD variables WIF_POOL_PROVIDER and/or WIF_POOL_AUDIENCE."
+        exit 1
+      fi
+      if [ -z "${GCP_OIDC_JWT:-}" ]; then
+        echo "ERROR: GCP_OIDC_JWT id_token is missing (check id_tokens + WIF_POOL_AUDIENCE)."
+        exit 1
+      fi
+      if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        apk add --no-cache curl jq
+      fi
+      echo "WIF: exchanging OIDC token via STS for SA=${SA}"
+      echo "WIF: WIF_POOL_AUDIENCE=${WIF_POOL_AUDIENCE}"
+      echo "WIF: WIF_POOL_PROVIDER=${WIF_POOL_PROVIDER}"
+      PAYLOAD="$(jq -n \
+        --arg aud "${WIF_POOL_PROVIDER}" \
+        --arg token "${GCP_OIDC_JWT}" \
+        '{
+          audience: $aud,
+          grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+          requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+          scope: "https://www.googleapis.com/auth/cloud-platform",
+          subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+          subjectToken: $token
+        }')"
+      STS_BODY="$(curl --silent --show-error --write-out '\n%{http_code}' \
+        "https://sts.googleapis.com/v1/token" \
+        --header "Accept: application/json" \
+        --header "Content-Type: application/json" \
+        --data "${PAYLOAD}")" || true
+      STS_CODE="$(echo "${STS_BODY}" | tail -n1)"
+      STS_JSON="$(echo "${STS_BODY}" | sed '$d')"
+      if [ "${STS_CODE}" != "200" ]; then
+        echo "ERROR: STS token exchange failed (HTTP ${STS_CODE})."
+        echo "${STS_JSON}" | jq . 2>/dev/null || echo "${STS_JSON}"
+        exit 22
+      fi
+      FEDERATED_TOKEN="$(echo "${STS_JSON}" | jq -r '.access_token // empty')"
+      if [ -z "${FEDERATED_TOKEN}" ] || [ "${FEDERATED_TOKEN}" = "null" ]; then
+        echo "ERROR: STS response missing access_token."
+        echo "${STS_JSON}" | jq . 2>/dev/null || echo "${STS_JSON}"
+        exit 1
+      fi
+      echo "WIF: STS exchange OK; requesting SA access token"
+      IAM_BODY="$(curl --silent --show-error --write-out '\n%{http_code}' -X POST \
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}:generateAccessToken" \
+        --header "Accept: application/json" \
+        --header "Content-Type: application/json" \
+        --header "Authorization: Bearer ${FEDERATED_TOKEN}" \
+        --data '{"scope": ["https://www.googleapis.com/auth/cloud-platform"]}')" || true
+      IAM_CODE="$(echo "${IAM_BODY}" | tail -n1)"
+      IAM_JSON="$(echo "${IAM_BODY}" | sed '$d')"
+      if [ "${IAM_CODE}" != "200" ]; then
+        echo "ERROR: generateAccessToken failed for ${SA} (HTTP ${IAM_CODE})."
+        echo "Check WIF principal binding for this GitLab project/ref to the service account."
+        echo "${IAM_JSON}" | jq . 2>/dev/null || echo "${IAM_JSON}"
+        exit 22
+      fi
+      ACCESS_TOKEN="$(echo "${IAM_JSON}" | jq -r '.accessToken // empty')"
+      if [ -z "${ACCESS_TOKEN}" ] || [ "${ACCESS_TOKEN}" = "null" ]; then
+        echo "ERROR: generateAccessToken response missing accessToken."
+        echo "${IAM_JSON}" | jq . 2>/dev/null || echo "${IAM_JSON}"
+        exit 1
+      fi
+      export GOOGLE_OAUTH_ACCESS_TOKEN="${ACCESS_TOKEN}"
+      echo "WIF authentication succeeded for ${SA}"
+    fi
+
+  write_artifacts: |
+    set -euo pipefail
+    if [ "${SKIP_WIF_AUTH:-}" = "true" ]; then
+      echo "SKIP_WIF_AUTH=true — writing empty token artifacts."
+      : > gcp_oauth_access_token
+      echo "GOOGLE_OAUTH_ACCESS_TOKEN=" > wif.env
+    elif [ -z "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+      echo "ERROR: GOOGLE_OAUTH_ACCESS_TOKEN is empty; run auth before write_artifacts."
+      exit 1
+    else
+      printf '%s' "${GOOGLE_OAUTH_ACCESS_TOKEN}" > gcp_oauth_access_token
+      # dotenv artifact — needed jobs receive GOOGLE_OAUTH_ACCESS_TOKEN automatically
+      echo "GOOGLE_OAUTH_ACCESS_TOKEN=${GOOGLE_OAUTH_ACCESS_TOKEN}" > wif.env
+      echo "Wrote gcp_oauth_access_token and wif.env"
+    fi
+
+  # Do not use "exit 0" on success — GitLab runs before_script/script steps in one shell;
+  # exit would skip terraform init/plan.
+  load_token: |
+    set -euo pipefail
+    if [ "${SKIP_WIF_AUTH:-}" = "true" ]; then
+      echo "SKIP_WIF_AUTH=true — not loading GCP token."
+    elif [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+      echo "GOOGLE_OAUTH_ACCESS_TOKEN already set (dotenv or environment)."
+    elif [ -f gcp_oauth_access_token ]; then
+      export GOOGLE_OAUTH_ACCESS_TOKEN="$(cat gcp_oauth_access_token)"
+      echo "Loaded GOOGLE_OAUTH_ACCESS_TOKEN from gcp_oauth_access_token artifact."
+    else
+      echo "ERROR: No GOOGLE_OAUTH_ACCESS_TOKEN (dotenv) and no gcp_oauth_access_token file."
+      echo "Need the :wif job artifacts on this job."
+      exit 1
+    fi
+
+# Visible WIF job — consumers need stage: auth and should needs: this job for plan/apply.
+"$[[ inputs.name_prefix ]]:wif":
+  extends: .$[[ inputs.name_prefix ]]_wif_auth
+  stage: auth
+  variables:
+    ONE_INFRA_WIF_ROLE: "$[[ inputs.wif_job_role ]]"
+  image:
+    name: "$[[ inputs.wif_image ]]"
+    entrypoint: [""]
+  script:
+    - !reference [.one_infra_wif, auth]
+    - !reference [.one_infra_wif, write_artifacts]
+  artifacts:
+    paths:
+      - gcp_oauth_access_token
+    reports:
+      dotenv: wif.env
+    expire_in: 1 hour
+    when: on_success

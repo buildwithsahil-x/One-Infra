@@ -1,0 +1,13 @@
+# One Infra factory landing zone CI (state groups)
+# One Terraform root per group directory; one <group>/<id>.tfvars + GitLab state per target.
+# Parent include detects changed targets and triggers a child pipeline.
+# Add a group: create its directory with a Terraform root and add it to state_groups.
+
+include:
+  - project: "${pipeline_project}"
+    file: "/terraform-factory-state-groups-parent.yml"
+    ref: "${pipeline_ref}"
+    inputs:
+      state_groups: "${state_groups}"
+      pipeline_project: "${pipeline_project}"
+      pipeline_ref: "${pipeline_ref}"

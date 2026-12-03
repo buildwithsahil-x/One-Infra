@@ -1,0 +1,23 @@
+variable "project_id" {
+  type        = string
+  description = "GCP project ID for this environment."
+  default     = "${project_id}"
+}
+
+variable "region" {
+  type        = string
+  description = "Default region for resources in this environment."
+  default     = "europe-west1"
+}
+
+variable "app_name" {
+  type        = string
+  description = "Application name (FinOps label)."
+  default     = "${app_name}"
+}
+
+variable "environment" {
+  type        = string
+  description = "Environment token (FinOps label)."
+  default     = "${environment}"
+}

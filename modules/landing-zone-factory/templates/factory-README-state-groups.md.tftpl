@@ -1,0 +1,41 @@
+# ${factory_name} - One Infra factory landing zone
+
+## Layout
+
+**State groups.** Each group is a directory with its own Terraform root. Every `<group>/<id>.tfvars` in it is one target with its own GitLab state.
+
+Groups: ${groups}
+
+| Item | Value |
+|------|-------|
+| File name | Target ID (for example a GCP project ID or a folder number). Passed to the root as `var.target_id`; do not repeat it inside the file |
+| GitLab state, job prefix | `<group>-<id>` |
+| GitLab environment of the apply job | `<group>` (approvals, when configured, cover every target in the group) |
+
+Code shared by several groups goes in `modules/`.
+
+**No GCP house project** - this factory deploys into **existing** projects and folders.
+
+CI identities (in master project `${master_project}`):
+
+- Deploy: `${service_account}` (CI variable `SERVICE_ACCOUNT`, protected default branch only)
+- Plan (read-only): `${plan_service_account}` (CI variable `PLAN_SERVICE_ACCOUNT`)
+
+## How to work
+
+1. Add or edit `<group>/<id>.tfvars` in a merge request. The pipeline plans that target only.
+2. Merge. The pipeline plans again on the default branch. A plan with changes ends with a warning; run the manual `<group>-<id>:apply` job for those targets (after approval, when the group environment requires it).
+3. Changing a group's `.tf` files plans every target in that group. Changing `modules/` or `.gitlab-ci.yml` plans every target.
+4. Set CI variable `FACTORY_PLAN_ALL=true` on a pipeline run to plan every target.
+
+## Removing a target
+
+Deleting a `.tfvars` file does **not** destroy its resources; the GitLab state stays. To remove a target:
+
+1. Empty the file (remove every resource from it) and merge
+2. Run the apply for that target
+3. Delete the file in a follow-up merge request
+
+## Networking
+
+Owned by the Networking team in their own repos - not configured here.

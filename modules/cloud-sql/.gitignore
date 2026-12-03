@@ -1,0 +1,15 @@
+.terraform/
+.terraform.tfstate.lock.info
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars.json
+
+# Local-only test harness and working notes, not part of the shipped module
+examples/
+IGB_REQUIREMENTS_CHECKLIST.md

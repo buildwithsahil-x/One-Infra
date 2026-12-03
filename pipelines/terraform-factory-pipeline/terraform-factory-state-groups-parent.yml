@@ -1,0 +1,283 @@
+# One Infra - parent CI for factory repos with state groups
+# Pin with: include.project + file + ref (SemVer tag)
+#
+# A state group is a top-level directory with its own Terraform root. Every
+# <group>/<id>.tfvars in it is one state: GitLab state and job prefix
+# <group>-<id>, root variable target_id = <id>, GitLab environment <group>.
+#
+# Runs fmt once and validate per group root, detects which states changed,
+# then triggers a child pipeline with a plan and a manual apply job per
+# selected state (job templates: terraform-factory-state-jobs.yml, included
+# once). Deleting a tfvars file does not destroy its resources.
+
+spec:
+  inputs:
+    state_groups:
+      type: string
+      regex: '^[a-z][a-z0-9_-]*( [a-z][a-z0-9_-]*)*$'
+      description: "Space-separated state group directories, e.g. \"projects folders\"."
+    pipeline_ref:
+      type: string
+      description: "SemVer tag of terraform-factory-pipeline (must match this include ref)."
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    pipeline_project:
+      type: string
+      default: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-factory-pipeline"
+      description: "GitLab path of terraform-factory-pipeline (child pipeline include)."
+    require_gitlab_token:
+      type: boolean
+      default: false
+      description: "Require GITLAB_PLAN_TOKEN (plan) and GITLAB_TOKEN (apply) for the GitLab Terraform provider (LZ factory root). Leave false for GCP-only factories."
+
+---
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - validate
+  - detect
+  - trigger
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  STATE_GROUPS: "$[[ inputs.state_groups ]]"
+  FACTORY_PIPELINE_PROJECT: "$[[ inputs.pipeline_project ]]"
+  FACTORY_PIPELINE_REF: "$[[ inputs.pipeline_ref ]]"
+  TERRAFORM_VERSION: "$[[ inputs.terraform_version ]]"
+  REQUIRE_GITLAB_TOKEN: "$[[ inputs.require_gitlab_token ]]"
+
+.state_groups_rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+fmt:
+  stage: validate
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  script:
+    - terraform fmt -check -recursive -diff
+  rules: !reference [.state_groups_rules, rules]
+
+validate:
+  stage: validate
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  cache:
+    key: tf-plugins-$[[ inputs.terraform_version ]]
+    paths:
+      - .terraform-plugin-cache/
+    policy: pull-push
+  script:
+    - |
+      set -eu
+      if ! command -v git >/dev/null 2>&1; then
+        apk add --no-cache git
+      fi
+      git config --global --replace-all url."https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/".insteadOf "https://${CI_SERVER_HOST}/"
+      export TF_PLUGIN_CACHE_DIR="${CI_PROJECT_DIR}/.terraform-plugin-cache"
+      mkdir -p "${TF_PLUGIN_CACHE_DIR}"
+      for group in ${STATE_GROUPS}; do
+        if [ ! -d "${CI_PROJECT_DIR}/${group}" ]; then
+          echo "ERROR: state group directory '${group}/' does not exist."
+          exit 1
+        fi
+        echo "== validate ${group}/"
+        cd "${CI_PROJECT_DIR}/${group}"
+        terraform init -backend=false
+        terraform validate
+      done
+  rules: !reference [.state_groups_rules, rules]
+
+detect_states:
+  stage: detect
+  image: alpine:3.20
+  variables:
+    # Full history so the diff base is always reachable.
+    GIT_DEPTH: "0"
+  needs:
+    - job: fmt
+    - job: validate
+  before_script:
+    - apk add --no-cache bash git findutils
+  script:
+    - |
+      cat > /tmp/detect-states.sh <<'SCRIPT'
+      #!/usr/bin/env bash
+      # Selects <group>/<id>.tfvars states to plan and writes the child pipeline.
+      #   <group>/<id>.tfvars changed           -> that state
+      #   any other file under <group>/ changed -> every state in that group
+      #   modules/** or .gitlab-ci.yml changed  -> every state in every group
+      #   FACTORY_PLAN_ALL=true or no diff base -> every state in every group
+      set -euo pipefail
+
+      OUTPUT_FILE="generated-factory-ci.yml"
+      read -r -a GROUP_LIST <<<"${STATE_GROUPS}"
+
+      group_states() {
+        find "$1" -maxdepth 1 -type f -name '*.tfvars' | sort
+      }
+
+      all_states() {
+        local g
+        for g in "${GROUP_LIST[@]}"; do
+          group_states "${g}"
+        done
+      }
+
+      diff_base() {
+        if [[ "${CI_PIPELINE_SOURCE:-}" == "merge_request_event" ]]; then
+          echo "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+        elif [[ -n "${CI_COMMIT_BEFORE_SHA:-}" && "${CI_COMMIT_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+          echo "${CI_COMMIT_BEFORE_SHA}"
+        fi
+      }
+
+      select_states() {
+        if [[ "${FACTORY_PLAN_ALL:-}" == "true" ]]; then
+          echo "FACTORY_PLAN_ALL=true - selecting every state" >&2
+          all_states
+          return
+        fi
+
+        local base changed
+        base="$(diff_base)"
+        if [[ -z "${base}" ]] || ! changed="$(git diff --name-only "${base}" HEAD)"; then
+          echo "WARN: no usable diff base - selecting every state" >&2
+          all_states
+          return
+        fi
+
+        local f g rest
+        while IFS= read -r f; do
+          [[ -z "${f}" ]] && continue
+          case "${f}" in
+            .gitlab-ci.yml | modules/*)
+              echo "Shared file ${f} changed - selecting every state" >&2
+              all_states
+              return
+              ;;
+          esac
+          for g in "${GROUP_LIST[@]}"; do
+            [[ "${f}" == "${g}/"* ]] || continue
+            rest="${f#"${g}/"}"
+            if [[ "${rest}" == *.tfvars && "${rest}" != */* ]]; then
+              if [[ -f "${f}" ]]; then
+                echo "${f}"
+              else
+                echo "NOTE: ${f} was deleted. Its resources are NOT destroyed and state ${g}-${rest%.tfvars} remains." >&2
+              fi
+            elif [[ "${rest}" == *.md || "${rest}" == *.example ]]; then
+              :
+            else
+              echo "Group root file ${f} changed - selecting every state in ${g}/" >&2
+              group_states "${g}"
+            fi
+          done
+        done <<<"${changed}"
+      }
+
+      # GitLab does not create a pipeline whose only jobs are in .pre/.post,
+      # so the noop job needs a regular stage.
+      write_noop() {
+        cat >"${OUTPUT_FILE}" <<EOF
+      workflow:
+        rules:
+          - when: always
+
+      stages:
+        - noop
+
+      noop:
+        stage: noop
+        image: alpine:3.20
+        script:
+          - echo "No state changes to plan."
+        rules:
+          - when: always
+      EOF
+      }
+
+      SELECTED=()
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && SELECTED+=("${line}")
+      done < <(select_states | awk '!seen[$0]++')
+
+      if [[ ${#SELECTED[@]} -eq 0 ]]; then
+        echo "No state changes to plan."
+        write_noop
+        exit 0
+      fi
+
+      echo "Selected states:"
+      printf '  - %s\n' "${SELECTED[@]}"
+
+      {
+        echo "workflow:"
+        echo "  rules:"
+        echo "    - when: always"
+        echo ""
+        echo "include:"
+        echo "  - project: \"${FACTORY_PIPELINE_PROJECT}\""
+        echo "    file: \"/terraform-factory-state-jobs.yml\""
+        echo "    ref: \"${FACTORY_PIPELINE_REF}\""
+        echo "    inputs:"
+        echo "      terraform_version: \"${TERRAFORM_VERSION}\""
+        echo "      require_gitlab_token: ${REQUIRE_GITLAB_TOKEN}"
+        for tfvars in "${SELECTED[@]}"; do
+          group="$(dirname "${tfvars}")"
+          id="$(basename "${tfvars}" .tfvars)"
+          if [[ ! "${id}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: ${tfvars}: file name must be a target ID (letters, digits, '.', '_', '-')." >&2
+            exit 1
+          fi
+          echo ""
+          echo "\"${group}-${id}:plan\":"
+          echo "  extends: .factory_state_plan"
+          echo "  variables:"
+          echo "    STATE_GROUP: \"${group}\""
+          echo "    TARGET_ID: \"${id}\""
+          echo ""
+          echo "\"${group}-${id}:apply\":"
+          echo "  extends: .factory_state_apply"
+          echo "  variables:"
+          echo "    STATE_GROUP: \"${group}\""
+          echo "    TARGET_ID: \"${id}\""
+          echo "  needs:"
+          echo "    - job: \"${group}-${id}:plan\""
+          echo "      artifacts: true"
+          echo "  resource_group: \"terraform-apply-${group}-${id}\""
+          echo "  environment:"
+          echo "    name: \"${group}\""
+        done
+      } >"${OUTPUT_FILE}"
+
+      echo "Wrote ${OUTPUT_FILE} with ${#SELECTED[@]} state(s)."
+      SCRIPT
+      bash /tmp/detect-states.sh
+  artifacts:
+    paths:
+      - generated-factory-ci.yml
+    expire_in: 1 day
+  rules: !reference [.state_groups_rules, rules]
+
+trigger_states:
+  stage: trigger
+  needs:
+    - job: detect_states
+      artifacts: true
+  trigger:
+    include:
+      - artifact: generated-factory-ci.yml
+        job: detect_states
+    strategy: depend
+  rules: !reference [.state_groups_rules, rules]

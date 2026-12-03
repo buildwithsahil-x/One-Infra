@@ -1,0 +1,14 @@
+# Generated for pipeline_layout = "branches"
+# Deploy from long-lived environment branches only (not from main).
+
+workflow:
+  rules:
+%{ for env in environments ~}
+    - if: $CI_COMMIT_BRANCH == "${env}"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "${env}"
+%{ endfor ~}
+
+include:
+  - project: "${pipeline_project}"
+    file: "/terraform-workload-branch-pipeline.yml"
+    ref: "${pipeline_ref}"

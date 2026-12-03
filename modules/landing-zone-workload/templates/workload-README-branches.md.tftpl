@@ -1,0 +1,23 @@
+# ${app_name} — One Infra workload landing zone (branch layout)
+
+## Pipeline layout: environment branches
+
+Terraform lives at the **repo root**. Each environment is a **long-lived Git branch** matching the LZ `environments` list.
+
+%{ for env, id in project_ids ~}
+- Branch `${env}` → GCP project `${id}` → GitLab state `${env}` → values file `${env}.tfvars`
+%{ endfor ~}
+
+### How to work
+
+1. Branch from / merge into the environment branch you want to change (e.g. `dev`).
+2. Put environment-specific values in `{env}.tfvars` (e.g. `dev.tfvars`). CI runs `terraform plan -var-file=$BRANCH.tfvars`.
+3. Keep `project_id` / `app_name` / `environment` out of tfvars when possible — CI sets them from the branch + `APP_NAME`.
+4. Do **not** use a shared `terraform.tfvars` for env-specific values (it would load on every branch).
+5. MR targeting that branch → CI plans against that env’s project/state/var-file.
+6. Merge, then manual `apply` on the environment branch (apply uses the saved plan).
+7. Do not deploy from `main` (bootstrap only).
+
+WIF bindings for deploy service accounts are created at landing-zone bootstrap (shared GitLab WIF pool; restricted by Git branch name).
+
+CI plans with the read-only `PLAN_SERVICE_ACCOUNT_<ENV>` and applies with `SERVICE_ACCOUNT_<ENV>` (both set on this GitLab project at bootstrap, with `APP_NAME`). Apply only works from the protected environment branch, in the protected GitLab environment of the same name.

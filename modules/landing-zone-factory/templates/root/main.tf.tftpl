@@ -1,0 +1,11 @@
+# Factory resources for ${factory_name}
+#
+# No house GCP project - instance resources target CONSUMER projects via each
+# instance's attributes. Example:
+#
+# module "instances" {
+#   source   = "..."
+#   for_each = var.instances
+#   project  = each.value.project_id   # consumer project
+#   ...
+# }

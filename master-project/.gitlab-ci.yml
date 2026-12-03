@@ -1,0 +1,8 @@
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-factory-pipeline"
+    file: "/terraform-factory-pipeline.yml"
+    ref: "v0.5.1"
+    inputs:
+      working_directory: "."
+      state_name: "default"
+      name_prefix: "default"

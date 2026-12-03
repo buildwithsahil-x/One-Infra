@@ -1,0 +1,158 @@
+# One Infra - job templates for state group child pipelines
+# Included once by the child pipeline that terraform-factory-state-groups-parent.yml
+# generates. Each state gets two jobs that extend these templates and set:
+#   STATE_GROUP  - group directory (Terraform root)
+#   TARGET_ID    - tfvars file stem; GitLab state is <STATE_GROUP>-<TARGET_ID>
+#
+# Plan exits 2 (allowed, shown as a warning) when the state has changes, so the
+# states to apply stand out. Apply is manual on the default branch only.
+
+spec:
+  inputs:
+    terraform_version:
+      type: string
+      default: "1.9.8"
+    require_gitlab_token:
+      type: boolean
+      default: false
+      description: "Require GITLAB_PLAN_TOKEN (plan) and GITLAB_TOKEN (apply) for the GitLab Terraform provider (LZ factory root). Leave false for GCP-only factories."
+
+---
+
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/google-wif-auth"
+    file: "/google-wif-auth.yml"
+    ref: "v0.2.0"
+    inputs:
+      name_prefix: "factory_state"
+      service_account: ""
+      wif_job_role: "plan"
+  - local: "/terraform-snippets.yml"
+
+stages:
+  - auth
+  - plan
+  - apply
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+# Every job mints its own token: one shared token can expire before hundreds of
+# queued plans have run.
+"factory_state:wif":
+  rules:
+    - when: never
+
+# GitLab provider env for state-group roots that stamp GitLab resources (LZ factory).
+# Plan jobs (ONE_INFRA_WIF_ROLE=plan) prefer the read-only GITLAB_PLAN_TOKEN and
+# fall back to GITLAB_TOKEN; apply jobs require GITLAB_TOKEN.
+.one_infra_state_gitlab_provider:
+  setup: |
+    set -euo pipefail
+    REQUIRE_GITLAB_TOKEN="$[[ inputs.require_gitlab_token ]]"
+    export GITLAB_BASE_URL="${GITLAB_BASE_URL:-${CI_API_V4_URL}}"
+    export GITLAB_EARLY_AUTH_CHECK="${GITLAB_EARLY_AUTH_CHECK:-false}"
+    if [ "${ONE_INFRA_WIF_ROLE:-deploy}" = "plan" ]; then
+      if [ -n "${GITLAB_PLAN_TOKEN:-}" ]; then
+        export GITLAB_TOKEN="${GITLAB_PLAN_TOKEN}"
+        echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_PLAN_TOKEN)"
+      elif [ -n "${GITLAB_TOKEN:-}" ]; then
+        echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_TOKEN)"
+      else
+        if [ "${REQUIRE_GITLAB_TOKEN}" = "true" ]; then
+          echo "ERROR: CI/CD variable GITLAB_PLAN_TOKEN or GITLAB_TOKEN is not set."
+          echo "Set unprotected GITLAB_PLAN_TOKEN (read_api) for plans, or protected GITLAB_TOKEN (api)."
+          echo "CI_JOB_TOKEN cannot authenticate the GitLab Terraform provider for LZ stamping."
+          exit 1
+        fi
+        echo "GITLAB_PLAN_TOKEN and GITLAB_TOKEN unset - skipping GitLab provider env (OK for GCP-only roots)."
+      fi
+    else
+      if [ -z "${GITLAB_TOKEN:-}" ]; then
+        if [ "${REQUIRE_GITLAB_TOKEN}" = "true" ]; then
+          echo "ERROR: CI/CD variable GITLAB_TOKEN is not set."
+          echo "Create a project or group access token (or PAT) with api scope on this GitLab,"
+          echo "then set masked CI variable GITLAB_TOKEN on this project (or parent group)."
+          echo "CI_JOB_TOKEN cannot authenticate the GitLab Terraform provider for LZ stamping."
+          exit 1
+        fi
+        echo "GITLAB_TOKEN unset - skipping GitLab provider env (OK for GCP-only roots)."
+      else
+        echo "GitLab provider: base_url=${GITLAB_BASE_URL} (token from GITLAB_TOKEN)"
+      fi
+    fi
+
+.factory_state_base:
+  extends: .factory_state_wif_auth
+  image:
+    name: hashicorp/terraform:$[[ inputs.terraform_version ]]
+    entrypoint: [""]
+  cache:
+    key: tf-plugins-$[[ inputs.terraform_version ]]
+    paths:
+      - .terraform-plugin-cache/
+    policy: pull
+  before_script:
+    - |
+      set -eu
+      if [ -z "${STATE_GROUP:-}" ] || [ -z "${TARGET_ID:-}" ]; then
+        echo "ERROR: STATE_GROUP and TARGET_ID must be set on the job."
+        exit 1
+      fi
+      export TF_ADDRESS="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${STATE_GROUP}-${TARGET_ID}"
+    - !reference [.one_infra_tf_plugin_cache, setup]
+    - !reference [.one_infra_wif, auth]
+    - !reference [.one_infra_state_gitlab_provider, setup]
+    - !reference [.one_infra_git_modules, setup]
+    - !reference [.one_infra_http_backend, setup]
+    - cd "${STATE_GROUP}"
+    - terraform --version
+    - !reference [.one_infra_http_backend, init]
+
+.factory_state_plan:
+  extends: .factory_state_base
+  stage: plan
+  variables:
+    ONE_INFRA_WIF_ROLE: "plan"
+  script:
+    - |
+      set -u
+      set +e
+      terraform plan -detailed-exitcode \
+        -var-file="${TARGET_ID}.tfvars" \
+        -var="target_id=${TARGET_ID}" \
+        -out="${TARGET_ID}.tfplan"
+      PLAN_EXIT=$?
+      set -e
+      if [ "${PLAN_EXIT}" -eq 1 ]; then
+        exit 1
+      fi
+      terraform show -no-color "${TARGET_ID}.tfplan" > "${TARGET_ID}.plan.txt"
+      if [ "${PLAN_EXIT}" -eq 2 ]; then
+        echo "State ${STATE_GROUP}-${TARGET_ID} has changes to apply."
+        exit 2
+      fi
+  allow_failure:
+    exit_codes: [2]
+  artifacts:
+    when: always
+    paths:
+      - ${STATE_GROUP}/${TARGET_ID}.tfplan
+      - ${STATE_GROUP}/${TARGET_ID}.plan.txt
+      - ${STATE_GROUP}/.terraform/providers
+    expire_in: 7 days
+  rules:
+    - when: on_success
+
+# Manual and non-blocking: a plan of every state leaves most applies with nothing
+# to do. Apply the states whose plan shows a warning.
+.factory_state_apply:
+  extends: .factory_state_base
+  stage: apply
+  script:
+    - terraform apply -auto-approve "${TARGET_ID}.tfplan"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true

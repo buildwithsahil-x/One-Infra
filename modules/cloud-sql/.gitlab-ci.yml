@@ -1,0 +1,7 @@
+include:
+  - project: "other/technology-and-operations-cloud/one-infra/pipelines/terraform-module-pipeline"
+    file: "/terraform-module-pipeline.yml"
+    ref: "v0.1.1"
+    inputs:
+      # Module requires Terraform >= 1.11 (write-only attrs / ephemeral passwords).
+      terraform_version: "1.11.0"

@@ -1,0 +1,12 @@
+# One Infra factory landing zone CI
+# Single root + state default. Deploy SA from CI variable SERVICE_ACCOUNT
+# (set by the landing-zone module at GitLab project bootstrap).
+
+include:
+  - project: "${pipeline_project}"
+    file: "/terraform-factory-pipeline.yml"
+    ref: "${pipeline_ref}"
+    inputs:
+      working_directory: "."
+      state_name: "default"
+      name_prefix: "default"
